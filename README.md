@@ -23,4 +23,11 @@
       <sub>Single pixel on display</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="https://github.com/user-attachments/assets/097f086c-b6ba-4af9-a6e7-054c54a802d7" alt="ShrikeGFX-HDL System Overview" width="80%" />
+      <br />
+      <sub> SPI communication testbench </sub>
+    </td>
+  </tr>
 </table>
