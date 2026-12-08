@@ -1,0 +1,295 @@
+`timescale 1ns / 1ps
+
+module tb_shrike_gfx_st7789;
+
+    // -------------------------------------------------------------------------
+    // Parameters & Simulation Controls
+    // -------------------------------------------------------------------------
+    localparam integer CLK_HZ          = 50_000_000;
+    localparam integer SPI_HZ          = 12_500_000;
+    localparam integer X_OFFSET        = 0;
+    localparam integer Y_OFFSET        = 0;
+    localparam real    HALF_CLK_PERIOD = 10.0; // 50 MHz -> 20 ns period
+    localparam integer WATCHDOG_CYCLES = 2_000_000;
+
+    // -------------------------------------------------------------------------
+    // DUT & Shader Signals
+    // -------------------------------------------------------------------------
+    reg         clk;
+    reg         rst_n;
+    reg         frame_start;
+
+    reg  [15:0] win_x0;
+    reg  [15:0] win_y0;
+    reg  [15:0] win_x1;
+    reg  [15:0] win_y1;
+
+    wire [15:0] pixel_x;
+    wire [15:0] pixel_y;
+    wire [15:0] pixel_rgb565;
+    wire        pixel_active;
+
+    wire        start_ready;
+    wire        display_busy;
+    wire        frame_done;
+    wire        init_done;
+
+    wire        spi_sck;
+    wire        spi_mosi;
+    wire        display_cs_n;
+    wire        display_dc;
+    wire        display_rst_n;
+
+    // Shader stimulus signals (matching example instantiation)
+    reg  [15:0]  duty_fill_width;
+    reg  [127:0] trace_history;
+    reg  [7:0]   char_code;
+    reg  [15:0]  text_x0;
+    reg  [15:0]  text_y0;
+
+    // -------------------------------------------------------------------------
+    // Instantiate Pixel Shader & ST7789 Controller Wrapper
+    // -------------------------------------------------------------------------
+    dashboard_shader layer (
+        .pixel_x         (pixel_x),
+        .pixel_y         (pixel_y),
+        .duty_fill_width (duty_fill_width),
+        .trace_history   (trace_history),
+        .char_code       (char_code),
+        .text_x0         (text_x0),
+        .text_y0         (text_y0),
+        .pixel_rgb565    (pixel_rgb565)
+    );
+
+    shrike_gfx_st7789 #(
+        .CLK_HZ   (CLK_HZ),
+        .SPI_HZ   (SPI_HZ),
+        .X_OFFSET (X_OFFSET),
+        .Y_OFFSET (Y_OFFSET)
+    ) tft (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .start         (frame_start),
+        .start_ready   (start_ready),
+        .win_x0        (win_x0),
+        .win_y0        (win_y0),
+        .win_x1        (win_x1),
+        .win_y1        (win_y1),
+        .pixel_x       (pixel_x),
+        .pixel_y       (pixel_y),
+        .pixel_active  (pixel_active),
+        .pixel_rgb565  (pixel_rgb565),
+        .busy          (display_busy),
+        .done          (frame_done),
+        .init_done     (init_done),
+        .spi_sck       (spi_sck),
+        .spi_mosi      (spi_mosi),
+        .display_cs_n  (display_cs_n),
+        .display_dc    (display_dc),
+        .display_rst_n (display_rst_n)
+    );
+
+    // -------------------------------------------------------------------------
+    // Clock Generation & Cycle Counter
+    // -------------------------------------------------------------------------
+    integer cycle_count;
+
+    initial begin
+        clk = 1'b0;
+        forever #(HALF_CLK_PERIOD) clk = ~clk;
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            cycle_count <= 0;
+        end else begin
+            cycle_count <= cycle_count + 1;
+            if (cycle_count >= WATCHDOG_CYCLES) begin
+                $display("[%0t ns] WATCHDOG TIMEOUT after %0d cycles (init_done=%b, busy=%b, px=%0d, py=%0d)",
+                         $time, cycle_count, init_done, display_busy, pixel_x, pixel_y);
+                $finish;
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Coordinate Window & Handshake Checker
+    // -------------------------------------------------------------------------
+    integer active_pixel_count;
+    integer coord_violation_count;
+    integer done_pulse_count;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            active_pixel_count  <= 0;
+            coord_violation_count <= 0;
+            done_pulse_count    <= 0;
+        end else begin
+            if (pixel_active) begin
+                active_pixel_count <= active_pixel_count + 1;
+                if ((pixel_x < win_x0) || (pixel_x > win_x1) ||
+                    (pixel_y < win_y0) || (pixel_y > win_y1)) begin
+                    coord_violation_count <= coord_violation_count + 1;
+                    $display("[%0t ns] ERROR: Pixel (%0d, %0d) outside window [%0d:%0d, %0d:%0d]",
+                             $time, pixel_x, pixel_y, win_x0, win_x1, win_y0, win_y1);
+                end
+            end
+
+            if (frame_done) begin
+                done_pulse_count <= done_pulse_count + 1;
+                $display("[%0t ns] INFO: frame_done asserted (total active pixels so far = %0d)",
+                         $time, active_pixel_count);
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // SPI Mode-0 Slave Monitor (Samples MOSI on posedge spi_sck when CS_N=0)
+    // -------------------------------------------------------------------------
+    reg  [7:0] spi_shift_reg;
+    integer    spi_bit_cnt;
+    integer    spi_cmd_bytes;
+    integer    spi_data_bytes;
+    reg        spi_dc_at_start;
+
+    always @(posedge spi_sck or posedge display_cs_n) begin
+        if (display_cs_n) begin
+            spi_bit_cnt <= 0;
+        end else begin
+            if (spi_bit_cnt == 0) begin
+                spi_dc_at_start <= display_dc;
+            end
+            spi_shift_reg <= {spi_shift_reg[6:0], spi_mosi};
+            if (spi_bit_cnt == 7) begin
+                spi_bit_cnt <= 0;
+                if (spi_dc_at_start == 1'b0) begin
+                    spi_cmd_bytes <= spi_cmd_bytes + 1;
+                    $display("[%0t ns] SPI CMD  byte = 8'h%02h",
+                             $time, {spi_shift_reg[6:0], spi_mosi});
+                end else begin
+                    spi_data_bytes <= spi_data_bytes + 1;
+                end
+            end else begin
+                spi_bit_cnt <= spi_bit_cnt + 1;
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Helper Task: Trigger a Window Frame Transfer
+    // -------------------------------------------------------------------------
+    task trigger_window_transfer;
+        input [15:0] x0;
+        input [15:0] y0;
+        input [15:0] x1;
+        input [15:0] y1;
+        integer wait_cycles;
+        begin
+            wait_cycles = 0;
+            while (!start_ready && (wait_cycles < 200_000)) begin
+                @(posedge clk);
+                wait_cycles = wait_cycles + 1;
+            end
+
+            if (!start_ready) begin
+                $display("[%0t ns] WARNING: start_ready did not assert within timeout", $time);
+            end
+
+            @(posedge clk);
+            win_x0      <= x0;
+            win_y0      <= y0;
+            win_x1      <= x1;
+            win_y1      <= y1;
+            frame_start <= 1'b1;
+
+            @(posedge clk);
+            frame_start <= 1'b0;
+            $display("[%0t ns] Started window transfer [%0d:%0d, %0d:%0d]",
+                     $time, x0, x1, y0, y1);
+        end
+    endtask
+
+    // -------------------------------------------------------------------------
+    // Main Stimulus Sequence
+    // -------------------------------------------------------------------------
+    integer i;
+
+    initial begin
+        // Dump waveforms for GTKWave / ModelSim / Vivado inspection
+        $dumpfile("tb_shrike_gfx_st7789.vcd");
+        $dumpvars(0, tb_shrike_gfx_st7789);
+
+        // Initialize inputs
+        rst_n           = 1'b0;
+        frame_start     = 1'b0;
+        win_x0          = 16'd0;
+        win_y0          = 16'd0;
+        win_x1          = 16'd239;
+        win_y1          = 16'd239;
+
+        duty_fill_width = 16'd60;
+        trace_history   = 128'hA55A_FF00_1234_5678_9ABC_DEF0_0F0F_55AA;
+        char_code       = 8'h50; // 'P'
+        text_x0         = 16'd8;
+        text_y0         = 16'd8;
+
+        spi_shift_reg   = 8'h00;
+        spi_bit_cnt     = 0;
+        spi_cmd_bytes   = 0;
+        spi_data_bytes  = 0;
+
+        // Hold active-low reset for 10 clock cycles
+        repeat (10) @(posedge clk);
+        rst_n = 1'b1;
+        $display("[%0t ns] Released rst_n (display_rst_n=%b)", $time, display_rst_n);
+
+        // Wait for controller initialization to complete
+        i = 0;
+        while (!init_done && (i < 500_000)) begin
+            @(posedge clk);
+            i = i + 1;
+        end
+        $display("[%0t ns] init_done=%b after %0d cycles", $time, init_done, i);
+
+        // Test 1: Full 240x240 window transfer
+        trigger_window_transfer(16'd0, 16'd0, 16'd239, 16'd239);
+
+        // Wait for completion or sample progress
+        i = 0;
+        while (!frame_done && (i < 600_000)) begin
+            @(posedge clk);
+            i = i + 1;
+        end
+
+        // Test 2: Update shader state & run a smaller dirty sub-window
+        duty_fill_width = 16'd140;
+        trace_history   = {trace_history[119:0], 8'h3C};
+        trigger_window_transfer(16'd16, 16'd32, 16'd63, 16'd63);
+
+        i = 0;
+        while (!frame_done && (i < 200_000)) begin
+            @(posedge clk);
+            i = i + 1;
+        end
+
+        // Summary report
+        $display("==========================================================");
+        $display("Testbench Summary:");
+        $display("  Total clock cycles     : %0d", cycle_count);
+        $display("  Active pixel cycles    : %0d", active_pixel_count);
+        $display("  Coord violations       : %0d", coord_violation_count);
+        $display("  Frame done pulses      : %0d", done_pulse_count);
+        $display("  SPI command bytes seen : %0d", spi_cmd_bytes);
+        $display("  SPI data bytes seen    : %0d", spi_data_bytes);
+        $display("==========================================================");
+
+        if (coord_violation_count == 0) begin
+            $display("RESULT: PASS");
+        end else begin
+            $display("RESULT: FAIL");
+        end
+
+        $finish;
+    end
+
+endmodule
