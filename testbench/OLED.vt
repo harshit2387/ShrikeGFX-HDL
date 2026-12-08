@@ -1,0 +1,503 @@
+`timescale 1ns / 1ps
+
+module tb_shrike_gfx_oled;
+
+    // -------------------------------------------------------------------------
+    // Global Simulation Parameters
+    // -------------------------------------------------------------------------
+    localparam integer CLK_HZ          = 50_000_000;
+    localparam integer SPI_HZ          = 10_000_000;
+    localparam integer PANEL_W         = 128;
+    localparam integer PANEL_H         = 64;
+    localparam real    HALF_CLK_PERIOD = 10.0; // 50 MHz -> 20 ns clock period
+    localparam integer WATCHDOG_CYCLES = 4_000_000;
+
+    // -------------------------------------------------------------------------
+    // Shared Control & Window Signals
+    // -------------------------------------------------------------------------
+    reg         clk;
+    reg         rst_n;
+
+    reg         ssd_start;
+    reg         sh_start;
+
+    reg  [15:0] win_x0;
+    reg  [15:0] win_y0;
+    reg  [15:0] win_x1;
+    reg  [15:0] win_y1;
+
+    // -------------------------------------------------------------------------
+    // SSD1306 (DISPLAY_TYPE = 1) Signals
+    // -------------------------------------------------------------------------
+    wire [15:0] ssd_px;
+    wire [15:0] ssd_py;
+    wire        ssd_px_active;
+    reg         ssd_px_on;
+
+    wire        ssd_start_ready;
+    wire        ssd_busy;
+    wire        ssd_done;
+    wire        ssd_init_done;
+
+    wire        ssd_spi_sck;
+    wire        ssd_spi_mosi;
+    wire        ssd_cs_n;
+    wire        ssd_dc;
+    wire        ssd_rst_n;
+
+    // -------------------------------------------------------------------------
+    // SH1106 (DISPLAY_TYPE = 2, COLUMN_OFFSET = 2) Signals
+    // -------------------------------------------------------------------------
+    wire [15:0] sh_px;
+    wire [15:0] sh_py;
+    wire        sh_px_active;
+    reg         sh_px_on;
+
+    wire        sh_start_ready;
+    wire        sh_busy;
+    wire        sh_done;
+    wire        sh_init_done;
+
+    wire        sh_spi_sck;
+    wire        sh_spi_mosi;
+    wire        sh_cs_n;
+    wire        sh_dc;
+    wire        sh_rst_n;
+
+    // -------------------------------------------------------------------------
+    // Combinational Test Pattern Generator (On-the-Fly Shader)
+    // pattern_mode:
+    //   2'd0 -> Checkerboard (alternating 8x8 blocks)
+    //   2'd1 -> Horizontal / Vertical stripes
+    //   2'd2 -> Solid window fill (for bounded dirty-window verification)
+    // -------------------------------------------------------------------------
+    reg  [1:0]  pattern_mode;
+
+    function automatic calc_pixel_on;
+        input [15:0] x;
+        input [15:0] y;
+        input [1:0]  mode;
+        begin
+            case (mode)
+                2'd0:    calc_pixel_on = ((x[3] ^ y[3]) == 1'b1);
+                2'd1:    calc_pixel_on = (x[2] ^ y[4]);
+                2'd2:    calc_pixel_on = 1'b1;
+                default: calc_pixel_on = 1'b0;
+            endcase
+        end
+    endfunction
+
+    always @(*) begin
+        ssd_px_on = calc_pixel_on(ssd_px, ssd_py, pattern_mode);
+        sh_px_on  = calc_pixel_on(sh_px,  sh_py,  pattern_mode);
+    end
+
+    // -------------------------------------------------------------------------
+    // DUT Instantiations: SSD1306 (DISPLAY_TYPE=1) & SH1106 (DISPLAY_TYPE=2)
+    // Note: Confirm exact port names in shrike_gfx_oled.v if your RTL differs
+    //       (e.g., pixel_data vs. pixel_on / pixel_bit).
+    // -------------------------------------------------------------------------
+    shrike_gfx_oled #(
+        .CLK_HZ        (CLK_HZ),
+        .SPI_HZ        (SPI_HZ),
+        .DISPLAY_TYPE  (1), // 1 = SSD1306
+        .COLUMN_OFFSET (0)
+    ) dut_ssd1306 (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .start         (ssd_start),
+        .start_ready   (ssd_start_ready),
+        .win_x0        (win_x0),
+        .win_y0        (win_y0),
+        .win_x1        (win_x1),
+        .win_y1        (win_y1),
+        .pixel_x       (ssd_px),
+        .pixel_y       (ssd_py),
+        .pixel_active  (ssd_px_active),
+        .pixel_on      (ssd_px_on),
+        .busy          (ssd_busy),
+        .done          (ssd_done),
+        .init_done     (ssd_init_done),
+        .spi_sck       (ssd_spi_sck),
+        .spi_mosi      (ssd_spi_mosi),
+        .display_cs_n  (ssd_cs_n),
+        .display_dc    (ssd_dc),
+        .display_rst_n (ssd_rst_n)
+    );
+
+    shrike_gfx_oled #(
+        .CLK_HZ        (CLK_HZ),
+        .SPI_HZ        (SPI_HZ),
+        .DISPLAY_TYPE  (2), // 2 = SH1106
+        .COLUMN_OFFSET (2)
+    ) dut_sh1106 (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .start         (sh_start),
+        .start_ready   (sh_start_ready),
+        .win_x0        (win_x0),
+        .win_y0        (win_y0),
+        .win_x1        (win_x1),
+        .win_y1        (win_y1),
+        .pixel_x       (sh_px),
+        .pixel_y       (sh_py),
+        .pixel_active  (sh_px_active),
+        .pixel_on      (sh_px_on),
+        .busy          (sh_busy),
+        .done          (sh_done),
+        .init_done     (sh_init_done),
+        .spi_sck       (sh_spi_sck),
+        .spi_mosi      (sh_spi_mosi),
+        .display_cs_n  (sh_cs_n),
+        .display_dc    (sh_dc),
+        .display_rst_n (sh_rst_n)
+    );
+
+    // -------------------------------------------------------------------------
+    // Clock & Watchdog
+    // -------------------------------------------------------------------------
+    integer cycle_cnt;
+
+    initial begin
+        clk = 1'b0;
+        forever #(HALF_CLK_PERIOD) clk = ~clk;
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            cycle_cnt <= 0;
+        end else begin
+            cycle_cnt <= cycle_cnt + 1;
+            if (cycle_cnt >= WATCHDOG_CYCLES) begin
+                $display("[%0t ns] WATCHDOG TIMEOUT at cycle %0d (ssd_init=%b sh_init=%b)",
+                         $time, cycle_cnt, ssd_init_done, sh_init_done);
+                $finish;
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Scoreboard & Coordinate Bound Checkers
+    // -------------------------------------------------------------------------
+    integer ssd_px_cnt;
+    integer ssd_coord_err;
+    integer ssd_done_cnt;
+
+    integer sh_px_cnt;
+    integer sh_coord_err;
+    integer sh_done_cnt;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ssd_px_cnt    <= 0;
+            ssd_coord_err <= 0;
+            ssd_done_cnt  <= 0;
+            sh_px_cnt     <= 0;
+            sh_coord_err  <= 0;
+            sh_done_cnt   <= 0;
+        end else begin
+            if (ssd_px_active) begin
+                ssd_px_cnt <= ssd_px_cnt + 1;
+                if ((ssd_px < win_x0) || (ssd_px > win_x1) ||
+                    (ssd_py < win_y0) || (ssd_py > win_y1)) begin
+                    ssd_coord_err <= ssd_coord_err + 1;
+                    $display("[%0t ns] [SSD1306] ERR: (%0d,%0d) outside [%0d:%0d, %0d:%0d]",
+                             $time, ssd_px, ssd_py, win_x0, win_x1, win_y0, win_y1);
+                end
+            end
+            if (ssd_done) begin
+                ssd_done_cnt <= ssd_done_cnt + 1;
+                $display("[%0t ns] [SSD1306] frame done #%0d (pixels=%0d)",
+                         $time, ssd_done_cnt + 1, ssd_px_cnt);
+            end
+
+            if (sh_px_active) begin
+                sh_px_cnt <= sh_px_cnt + 1;
+                if ((sh_px < win_x0) || (sh_px > win_x1) ||
+                    (sh_py < win_y0) || (sh_py > win_y1)) begin
+                    sh_coord_err <= sh_coord_err + 1;
+                    $display("[%0t ns] [SH1106] ERR: (%0d,%0d) outside [%0d:%0d, %0d:%0d]",
+                             $time, sh_px, sh_py, win_x0, win_x1, win_y0, win_y1);
+                end
+            end
+            if (sh_done) begin
+                sh_done_cnt <= sh_done_cnt + 1;
+                $display("[%0t ns] [SH1106] frame done #%0d (pixels=%0d)",
+                         $time, sh_done_cnt + 1, sh_px_cnt);
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // SPI Mode-0 Bus Monitor & Virtual 128x64 Page-Bit Reconstructor
+    // Tracks page (0..7) and column (0..127) and unpacks 8 vertical bits/byte.
+    // -------------------------------------------------------------------------
+    reg  [7:0] ssd_sr;
+    integer    ssd_bit_idx;
+    reg        ssd_byte_dc;
+    integer    ssd_cmd_cnt;
+    integer    ssd_data_cnt;
+    integer    ssd_cur_page;
+    integer    ssd_cur_col;
+    reg        ssd_vram [0:63][0:127];
+
+    reg  [7:0] sh_sr;
+    integer    sh_bit_idx;
+    reg        sh_byte_dc;
+    integer    sh_cmd_cnt;
+    integer    sh_data_cnt;
+    integer    sh_cur_page;
+    integer    sh_cur_col;
+    reg  [3:0] sh_col_lo;
+    reg  [3:0] sh_col_hi;
+    reg        sh_vram [0:63][0:127];
+
+    task automatic clear_vram_ssd;
+        integer r, c;
+        begin
+            for (r = 0; r < 64; r = r + 1)
+                for (c = 0; c < 128; c = c + 1)
+                    ssd_vram[r][c] = 1'b0;
+        end
+    endtask
+
+    task automatic clear_vram_sh;
+        integer r, c;
+        begin
+            for (r = 0; r < 64; r = r + 1)
+                for (c = 0; c < 128; c = c + 1)
+                    sh_vram[r][c] = 1'b0;
+        end
+    endtask
+
+    // SSD1306 SPI byte capture
+    reg [7:0] ssd_rx_byte;
+    integer   ssd_row_bit;
+
+    always @(posedge ssd_spi_sck or posedge ssd_cs_n) begin
+        if (ssd_cs_n) begin
+            ssd_bit_idx <= 0;
+        end else begin
+            if (ssd_bit_idx == 0)
+                ssd_byte_dc <= ssd_dc;
+
+            ssd_sr <= {ssd_sr[6:0], ssd_spi_mosi};
+
+            if (ssd_bit_idx == 7) begin
+                ssd_rx_byte = {ssd_sr[6:0], ssd_spi_mosi};
+                ssd_bit_idx <= 0;
+
+                if (ssd_byte_dc == 1'b0) begin
+                    ssd_cmd_cnt <= ssd_cmd_cnt + 1;
+                    // Page address command 0xB0..0xB7
+                    if ((ssd_rx_byte & 8'hF8) == 8'hB0) begin
+                        ssd_cur_page <= ssd_rx_byte[2:0];
+                        ssd_cur_col  <= 0;
+                    end
+                end else begin
+                    ssd_data_cnt <= ssd_data_cnt + 1;
+                    if (ssd_cur_col < 128 && ssd_cur_page < 8) begin
+                        for (ssd_row_bit = 0; ssd_row_bit < 8; ssd_row_bit = ssd_row_bit + 1) begin
+                            ssd_vram[(ssd_cur_page * 8) + ssd_row_bit][ssd_cur_col] <= ssd_rx_byte[ssd_row_bit];
+                        end
+                    end
+                    if (ssd_cur_col == 127) begin
+                        ssd_cur_col  <= 0;
+                        ssd_cur_page <= (ssd_cur_page == 7) ? 0 : (ssd_cur_page + 1);
+                    end else begin
+                        ssd_cur_col <= ssd_cur_col + 1;
+                    end
+                end
+            end else begin
+                ssd_bit_idx <= ssd_bit_idx + 1;
+            end
+        end
+    end
+
+    // SH1106 SPI byte capture (handles page 0xB0..0xB7 and lower/upper column nibbles)
+    reg [7:0] sh_rx_byte;
+    integer   sh_row_bit;
+    integer   sh_effective_col;
+
+    always @(posedge sh_spi_sck or posedge sh_cs_n) begin
+        if (sh_cs_n) begin
+            sh_bit_idx <= 0;
+        end else begin
+            if (sh_bit_idx == 0)
+                sh_byte_dc <= sh_dc;
+
+            sh_sr <= {sh_sr[6:0], sh_spi_mosi};
+
+            if (sh_bit_idx == 7) begin
+                sh_rx_byte = {sh_sr[6:0], sh_spi_mosi};
+                sh_bit_idx <= 0;
+
+                if (sh_byte_dc == 1'b0) begin
+                    sh_cmd_cnt <= sh_cmd_cnt + 1;
+                    if ((sh_rx_byte & 8'hF8) == 8'hB0) begin
+                        sh_cur_page <= sh_rx_byte[2:0];
+                    end else if ((sh_rx_byte & 8'hF0) == 8'h00) begin
+                        sh_col_lo  <= sh_rx_byte[3:0];
+                        sh_cur_col <= ({sh_col_hi, sh_rx_byte[3:0]} >= 2) ? ({sh_col_hi, sh_rx_byte[3:0]} - 2) : 0;
+                    end else if ((sh_rx_byte & 8'hF0) == 8'h10) begin
+                        sh_col_hi  <= sh_rx_byte[3:0];
+                        sh_cur_col <= ({sh_rx_byte[3:0], sh_col_lo} >= 2) ? ({sh_rx_byte[3:0], sh_col_lo} - 2) : 0;
+                    end
+                end else begin
+                    sh_data_cnt <= sh_data_cnt + 1;
+                    sh_effective_col = sh_cur_col;
+                    if (sh_effective_col >= 0 && sh_effective_col < 128 && sh_cur_page < 8) begin
+                        for (sh_row_bit = 0; sh_row_bit < 8; sh_row_bit = sh_row_bit + 1) begin
+                            sh_vram[(sh_cur_page * 8) + sh_row_bit][sh_effective_col] <= sh_rx_byte[sh_row_bit];
+                        end
+                    end
+                    sh_cur_col <= sh_cur_col + 1;
+                end
+            end else begin
+                sh_bit_idx <= sh_bit_idx + 1;
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Stimulus Tasks
+    // -------------------------------------------------------------------------
+    task automatic run_ssd_window;
+        input [15:0] x0;
+        input [15:0] y0;
+        input [15:0] x1;
+        input [15:0] y1;
+        input [1:0]  mode;
+        integer t_wait;
+        begin
+            t_wait = 0;
+            while (!ssd_start_ready && t_wait < 500_000) begin
+                @(posedge clk);
+                t_wait = t_wait + 1;
+            end
+            @(posedge clk);
+            win_x0       <= x0;
+            win_y0       <= y0;
+            win_x1       <= x1;
+            win_y1       <= y1;
+            pattern_mode <= mode;
+            ssd_start    <= 1'b1;
+            @(posedge clk);
+            ssd_start    <= 1'b0;
+
+            t_wait = 0;
+            while (!ssd_done && t_wait < 1_500_000) begin
+                @(posedge clk);
+                t_wait = t_wait + 1;
+            end
+        end
+    endtask
+
+    task automatic run_sh_window;
+        input [15:0] x0;
+        input [15:0] y0;
+        input [15:0] x1;
+        input [15:0] y1;
+        input [1:0]  mode;
+        integer t_wait;
+        begin
+            t_wait = 0;
+            while (!sh_start_ready && t_wait < 500_000) begin
+                @(posedge clk);
+                t_wait = t_wait + 1;
+            end
+            @(posedge clk);
+            win_x0       <= x0;
+            win_y0       <= y0;
+            win_x1       <= x1;
+            win_y1       <= y1;
+            pattern_mode <= mode;
+            sh_start     <= 1'b1;
+            @(posedge clk);
+            sh_start     <= 1'b0;
+
+            t_wait = 0;
+            while (!sh_done && t_wait < 1_500_000) begin
+                @(posedge clk);
+                t_wait = t_wait + 1;
+            end
+        end
+    endtask
+
+    // -------------------------------------------------------------------------
+    // Main Test Sequence
+    // -------------------------------------------------------------------------
+    integer w_cnt;
+
+    initial begin
+        $dumpfile("tb_shrike_gfx_oled.vcd");
+        $dumpvars(0, tb_shrike_gfx_oled);
+
+        rst_n        = 1'b0;
+        ssd_start    = 1'b0;
+        sh_start     = 1'b0;
+        win_x0       = 16'd0;
+        win_y0       = 16'd0;
+        win_x1       = 16'd127;
+        win_y1       = 16'd63;
+        pattern_mode = 2'd0;
+
+        ssd_sr       = 8'h00;
+        ssd_bit_idx  = 0;
+        ssd_cmd_cnt  = 0;
+        ssd_data_cnt = 0;
+        ssd_cur_page = 0;
+        ssd_cur_col  = 0;
+
+        sh_sr        = 8'h00;
+        sh_bit_idx   = 0;
+        sh_cmd_cnt   = 0;
+        sh_data_cnt  = 0;
+        sh_cur_page  = 0;
+        sh_cur_col   = 0;
+        sh_col_lo    = 4'd0;
+        sh_col_hi    = 4'd0;
+
+        clear_vram_ssd();
+        clear_vram_sh();
+
+        // Reset pulse
+        repeat (10) @(posedge clk);
+        rst_n = 1'b1;
+        $display("[%0t ns] Released rst_n", $time);
+
+        // Wait for both controllers to finish initialization
+        w_cnt = 0;
+        while ((!ssd_init_done || !sh_init_done) && (w_cnt < 1_000_000)) begin
+            @(posedge clk);
+            w_cnt = w_cnt + 1;
+        end
+        $display("[%0t ns] Init check: ssd_init_done=%b sh_init_done=%b (cycles=%0d)",
+                 $time, ssd_init_done, sh_init_done, w_cnt);
+
+        // 1. SSD1306: Full 128x64 checkerboard, then bounded sub-window [16:47, 8:23]
+        run_ssd_window(16'd0,  16'd0,  16'd127, 16'd63, 2'd0);
+        run_ssd_window(16'd16, 16'd8,  16'd47,  16'd23, 2'd2);
+
+        // 2. SH1106: Full 128x64 stripe pattern, then bounded sub-window [24:55, 16:31]
+        run_sh_window(16'd0,  16'd0,  16'd127, 16'd63, 2'd1);
+        run_sh_window(16'd24, 16'd16, 16'd55,  16'd31, 2'd2);
+
+        $display("================================================================");
+        $display("OLED Testbench Summary (SSD1306 vs SH1106):");
+        $display("  SSD1306 -> active_px=%0d, coord_err=%0d, done=%0d, cmd_bytes=%0d, data_bytes=%0d",
+                 ssd_px_cnt, ssd_coord_err, ssd_done_cnt, ssd_cmd_cnt, ssd_data_cnt);
+        $display("  SH1106  -> active_px=%0d, coord_err=%0d, done=%0d, cmd_bytes=%0d, data_bytes=%0d",
+                 sh_px_cnt, sh_coord_err, sh_done_cnt, sh_cmd_cnt, sh_data_cnt);
+        $display("================================================================");
+
+        if ((ssd_coord_err == 0) && (sh_coord_err == 0)) begin
+            $display("RESULT: PASS");
+        end else begin
+            $display("RESULT: FAIL");
+        end
+
+        $finish;
+    end
+
+endmodule
